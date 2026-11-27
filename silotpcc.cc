@@ -116,6 +116,61 @@ bool worker_exec_one(void *w, uint64_t *widx)
 
 }
 
+/*
+ * lc-app abort counters: helpers for the per-thread statistics kept in
+ * silotpcc-linux.c. None of these is called on the commit path.
+ */
+
+/* Abort reason (transaction_base::abort_reason) of the txn that just aborted
+ * on this thread; reads and clears it. */
+int silotpcc_last_abort_reason(void)
+{
+	int &r = ndb_last_abort_reason();
+	int ret = r;
+	r = transaction_base::ABORT_REASON_NONE;
+	return ret;
+}
+
+int silotpcc_num_abort_reasons(void)
+{
+	return transaction_base::ABORT_REASON_READ_ABSENCE_INTEREFERENCE + 1;
+}
+
+/* Engine name of an abort reason without the ABORT_REASON_ prefix. */
+const char *silotpcc_abort_reason_name(int reason)
+{
+	if (reason < 0 || reason >= silotpcc_num_abort_reasons())
+		return "UNKNOWN";
+	const char *s = transaction_base::AbortReasonStr((transaction_base::abort_reason)reason);
+	const char *prefix = "ABORT_REASON_";
+	if (!strncmp(s, prefix, strlen(prefix)))
+		s += strlen(prefix);
+	return s;
+}
+
+/* Writes "0=<name>,1=<name>,..." for the worker's workload descriptor: the
+ * index is the one worker_exec_one() reports through *widx. */
+int silotpcc_txn_names(void *w, char *buf, size_t len)
+{
+	my_bench_worker *worker = (my_bench_worker *)w;
+	auto workload = worker->get_workload();
+	size_t n = 0;
+
+	if (!len)
+		return 0;
+	buf[0] = 0;
+	for (size_t i = 0; i < workload.size() && n < len; i++)
+		n += snprintf(buf + n, len - n, "%s%zu=%s", i ? "," : "", i, workload[i].name.c_str());
+	return workload.size();
+}
+
+/* Home warehouse of the worker made by new_worker(thread_hint); same formula
+ * as tpcc_bench_runner::mkworker() in benchmarks/tpcc.cc. */
+unsigned int silotpcc_home_warehouse(unsigned int thread_hint)
+{
+	return (thread_hint % (unsigned int)scale_factor) + 1;
+}
+
 bool silotpcc_exec_one(int thread_id)
 {
 	abort();

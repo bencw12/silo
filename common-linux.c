@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <time.h>
 
 #include "config.h"
 #include "common.h"
@@ -168,9 +169,31 @@ uint64_t ntohll(uint64_t value)
 }
 
 extern void silotpcc_exec_gc(void);
+
+/*
+ * lc-app abort counters: each serving thread reports its own counters
+ * (silotpcc_stats_report() in silotpcc-linux.c) after a request once at least
+ * stats_tsc_interval (one second of TSC ticks, calibrated at startup) has
+ * passed since its last report. The check reuses the rdtsc() the request
+ * path already does; an idle thread reports nothing.
+ */
+extern void silotpcc_stats_report(void);
+static uint64_t stats_tsc_interval = ~0ULL;
+static __thread uint64_t stats_next_tsc = ~0ULL;
+static uint64_t stats_cal_tsc, stats_cal_ns;
+
+static uint64_t stats_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
 static void drive_machine(struct conn *conn)
 {
 	ssize_t ret;
+	uint64_t tsc = 0;
 
 	switch (conn->state) {
 	case STATE_RECEIVE:
@@ -182,7 +205,8 @@ next_request:
 		/* fallthrough */
 	case STATE_SPIN:
 		process_request();
-		conn->payload.randomness = htobe64(rdtsc());
+		tsc = rdtsc();
+		conn->payload.randomness = htobe64(tsc);
 		conn->state = STATE_SEND;
 		/* fallthrough */
 	case STATE_SEND:
@@ -190,6 +214,11 @@ next_request:
 		if (handle_ret(conn, ret, __LINE__))
 			return;
 		conn->state = STATE_RECEIVE;
+		/* tsc is 0 when the send was resumed after EAGAIN: report next time */
+		if (__builtin_expect(tsc >= stats_next_tsc, 0)) {
+			silotpcc_stats_report();
+			stats_next_tsc = tsc + stats_tsc_interval;
+		}
 		if (avail_bytes(conn) >= sizeof(conn->payload))
 			goto next_request;
 		break;
@@ -301,6 +330,7 @@ static void *tcp_thread_main(void *arg)
 	thread_no = (long) arg;
 
 	init_thread();
+	stats_next_tsc = rdtsc() + stats_tsc_interval;
 
 	epollfd[thread_no] = epoll_create1(0);
 	ev.events = EPOLLIN;
@@ -310,7 +340,9 @@ static void *tcp_thread_main(void *arg)
 
 	while (1) {
 		nfds = epoll_wait(epollfd[thread_no], events, CONFIG_MAX_EVENTS, -1);
-		assert(nfds > 0);
+		/* lc-app: under Junction epoll_wait can return early (EINTR / no events). */
+		if (nfds <= 0)
+			continue;
 		for (i = 0; i < nfds; i++) {
 			if (events[i].data.u32 == 0) {
 				conn_sock = accept(sock, NULL, NULL);
@@ -320,8 +352,8 @@ static void *tcp_thread_main(void *arg)
 				}
 				setnonblocking(conn_sock);
 				if (setsockopt(conn_sock, IPPROTO_TCP, TCP_NODELAY, (void *) &one, sizeof(one))) {
+					/* lc-app: Junction rejects TCP_NODELAY (its stack never delays); carry on. */
 					perror("setsockopt(TCP_NODELAY)");
-					exit(1);
 				}
 				conn = malloc(sizeof *conn);
 #if CONFIG_REGISTER_FD_TO_ALL_EPOLLS
@@ -362,14 +394,26 @@ void init_linux(int n_cpu, int port)
 	nr_cpu = n_cpu;
 
 	listen_port = port;
+
+	/* first TSC calibration point; the second is in start_linux_server() */
+	stats_cal_ns = stats_now_ns();
+	stats_cal_tsc = rdtsc();
 }
 
 void start_linux_server(void)
 {
 	int i;
 	pthread_t tid;
+	uint64_t ns, tsc;
+
+	/* TSC ticks per second, measured across application init (>= 10 ms) */
+	while ((ns = stats_now_ns()) - stats_cal_ns < 10000000ULL)
+		usleep(1000);
+	tsc = rdtsc();
+	stats_tsc_interval = (uint64_t)((double)(tsc - stats_cal_tsc) * 1e9 / (double)(ns - stats_cal_ns));
 
 	printf("starting linux server with %d threads, port %d\n", nr_cpu, listen_port);
+	fflush(stdout); /* lc-app: the harness waits for this line */
 	fflush(stdout);
 	for (i = 1; i < nr_cpu; i++) {
 		if (pthread_create(&tid, NULL, tcp_thread_main, (void *) (long) i)) {
